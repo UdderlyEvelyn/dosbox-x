@@ -31,6 +31,7 @@
 #include "callback.h"
 #include "debug.h"
 #include "cpu.h"
+#include "paging.h"
 #include "menu.h"
 #include "crc32.h"
 #include "drives.h"
@@ -109,6 +110,79 @@ void DOS_UpdatePSPName(void) {
 	GFX_SetTitle(-1,-1,-1,false);
 }
 
+/* Parent CPU state saved at DOS_Execute (LOADNGO) and restored in
+ * DOS_Terminate before returning to the parent. A PM child (e.g. a
+ * DPMI stub that LGDTs to its own GDT, runs ring-0 host code, and
+ * switches CR3 per client) leaves DOSBox's GDT/LDT/CR3 tracking
+ * pointing at the child's tables, and its RM-mode switch path
+ * (XMS local A20 disable) drops the A20 alias bit - which makes
+ * every TLB fill above 1MB alias physical bit 20 away, including
+ * the parent GDT page the termination return reads its descriptor
+ * from ("JMP Illegal descriptor type 0"). Restoring the parent's
+ * A20/CR3/GDTR/LDTR/IDTR here mirrors what real hardware presents
+ * to the parent's return stub: it resumes with its own paging and
+ * descriptor tables and A20 enabled as at EXEC time. Snapshot
+ * stack is LIFO for nested EXECs; only LOADNGO pushes (it is the
+ * only form that runs a child to termination), and DOS_Terminate
+ * pops exactly once on that path. */
+struct DOS_ExecCpuSnapshot {
+	PhysPt gdt_base;
+	Bitu gdt_limit;
+	Bitu ldtr;
+	PhysPt idt_base;
+	Bitu idt_limit;
+	bool pmode;
+	Bitu cpl;
+	PhysPt cr3;
+	bool a20_enabled;
+};
+static DOS_ExecCpuSnapshot exec_cpu_snapshots[16];
+static unsigned exec_cpu_snapshot_depth = 0;
+
+static void DOS_ExecSnapshotPush(void) {
+	if (exec_cpu_snapshot_depth >= 16) return;
+	DOS_ExecCpuSnapshot &s = exec_cpu_snapshots[exec_cpu_snapshot_depth++];
+	s.gdt_base = cpu.gdt.GetBase();
+	s.gdt_limit = cpu.gdt.GetLimit();
+	s.ldtr = cpu.gdt.SLDT();
+	s.idt_base = cpu.idt.GetBase();
+	s.idt_limit = cpu.idt.GetLimit();
+	s.pmode = cpu.pmode;
+	s.cpl = cpu.cpl;
+	s.cr3 = paging.cr3;
+	s.a20_enabled = MEM_A20_Enabled();
+}
+
+static void DOS_ExecSnapshotPop(void) {
+	if (exec_cpu_snapshot_depth == 0) return;
+	DOS_ExecCpuSnapshot &s = exec_cpu_snapshots[--exec_cpu_snapshot_depth];
+	/* Restore descriptor tables + paging base only when the parent
+	 * had PM descriptor state at EXEC time (nonzero GDT/LDT). For a
+	 * plain RM parent (DOSBox shell boot EXECs) the snapshot holds
+	 * DOSBox's initial zeroed tracking state; restoring zeros there
+	 * would clobber state the child's return stub still needs for
+	 * its own LGDT/LLDT sequence, so leave current state alone. */
+	if (s.gdt_base != 0 || s.ldtr != 0) {
+		/* A20 first: the child's RM-mode switch path (XMS local
+		 * disable via the guest stub) may have dropped the A20
+		 * alias bit, which makes every TLB fill above 1MB alias
+		 * bit 20 away - including the parent GDT page the return
+		 * jump reads its descriptor from. Restoring the parent
+		 * A20 state (and clearing the TLB on mask change, inside
+		 * MEM_A20_Enable) makes those reads resolve correctly. */
+		MEM_A20_Enable(s.a20_enabled);
+		PAGING_SetDirBase(s.cr3);
+		cpu.gdt.SetBase(s.gdt_base);
+		cpu.gdt.SetLimit(s.gdt_limit);
+		cpu.idt.SetBase(s.idt_base);
+		cpu.idt.SetLimit(s.idt_limit);
+		/* Reload the LDT from the restored GDT. */
+		CPU_LLDT(s.ldtr);
+	}
+	cpu.pmode = s.pmode;
+	CPU_SetCPL(s.cpl);
+}
+
 void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
 
 	dos.return_code=exitcode;
@@ -155,6 +229,11 @@ void DOS_Terminate(uint16_t pspseg,bool tsr,uint8_t exitcode) {
 	real_writew(SegValue(ss),reg_sp+4,0x7202);
 	// Free memory owned by process
 	if (!tsr) DOS_FreeProcessMemory(pspseg);
+	/* Restore the parent's descriptor-table state saved at EXEC so
+	 * the return to the parent (IRET/JMP through the stack frame
+	 * prepared above) resolves selectors in the parent's GDT/LDT,
+	 * not the terminated child's. */
+	DOS_ExecSnapshotPop();
 	DOS_UpdatePSPName();
 
 	dos.errorcode=0;
@@ -972,6 +1051,7 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 	}
 
 	if (flags==LOADNGO) {
+		DOS_ExecSnapshotPush();
 		if ((reg_sp>0xfffe) || (reg_sp<18)) LOG(LOG_EXEC,LOG_ERROR)("stack underflow/wrap at EXEC");
 		/* Set the stack for new program */
 		SegSet16(ss,RealSeg(sssp));reg_sp=RealOff(sssp);
