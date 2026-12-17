@@ -542,6 +542,16 @@ static void inline master_startIRQ(Bitu i){
 
 void PIC_runIRQs(void) {
     if (GCC_UNLIKELY(!PIC_IRQCheck)) return;
+    /* A DPMI host (e.g. HDPMI32) switches IDTs around mode
+     * transitions: it LIDTs the null IDT (base 0) for real mode,
+     * then clears CR0.PE. Between the LIDT and the CR0 write,
+     * cpu.pmode is still set here while the tracked IDT base is
+     * 0, and delivering through the PM path reads gates from
+     * the IVT (linear 0) and E_Exits on an invalid gate type.
+     * On hardware the host masks this window with CLI; if our
+     * IF tracking lags (dynrec lazy flags), deferral matches
+     * the masked intent: leave PIC_IRQCheck set, retry later. */
+    if (GCC_UNLIKELY(cpu.pmode && cpu.idt.GetBase() == 0)) return;
     if (GCC_UNLIKELY(cpudecoder==CPU_Core_Normal_Trap_Run)) return; // FIXME: Why?
     if (GCC_UNLIKELY(CPU_NMI_active)) return;
     if (GCC_UNLIKELY(CPU_NMI_pending && CPU_NMI_gate)) {
